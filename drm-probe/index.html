@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Windows browser DRM capability probe</title>
+  <style>
+    :root { font-family: system-ui, sans-serif; color: #172033; background: #f4f6fa; }
+    body { max-width: 1180px; margin: 32px auto; padding: 0 20px; line-height: 1.45; }
+    h1 { font-size: 1.7rem; margin-bottom: 0.25rem; }
+    h2 { margin-top: 2rem; font-size: 1.25rem; }
+    p { max-width: 900px; }
+    .card { background: white; padding: 20px 24px; border: 1px solid #d8deea; border-radius: 10px; margin: 16px 0; }
+    .note { border-left: 4px solid #9b6a00; background: #fff8e6; padding: 12px 16px; }
+    label { display: block; font-weight: 600; margin-bottom: 6px; }
+    input[type="text"] { width: min(100%, 650px); padding: 8px 10px; border: 1px solid #aeb8cb; border-radius: 5px; font: inherit; }
+    .controls { display: flex; gap: 10px; flex-wrap: wrap; margin: 16px 0; align-items: center; }
+    button { padding: 9px 14px; border: 0; border-radius: 5px; background: #164f9e; color: white; font: inherit; cursor: pointer; }
+    button.secondary { background: #e7ecf5; color: #172033; }
+    button:disabled { opacity: 0.55; cursor: wait; }
+    #status { font-weight: 600; }
+    .table-wrap { overflow-x: auto; }
+    table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+    th, td { text-align: left; vertical-align: top; border-bottom: 1px solid #d8deea; padding: 8px 10px; }
+    th { background: #f0f3f8; position: sticky; top: 0; }
+    .yes { color: #11612c; font-weight: 700; }
+    .no { color: #a12626; font-weight: 700; }
+    code { font-size: 0.88em; overflow-wrap: anywhere; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #101725; color: #eef3fc; padding: 16px; border-radius: 8px; font-size: 0.82rem; max-height: 480px; overflow: auto; }
+    .small { font-size: 0.9rem; color: #46536a; }
+  </style>
+</head>
+<body>
+  <h1>Windows browser DRM capability probe</h1>
+  <p>This page tests what the browser exposes through Encrypted Media Extensions. It runs entirely on this computer. It does not upload, save, or transmit the results.</p>
+
+  <div class="card">
+    <label for="label">Test label (optional)</label>
+    <input id="label" type="text" maxlength="160" placeholder="Example: Windows 11 laptop display, Chrome stable, external HDMI off">
+    <p class="small">Include the machine/display/browser context here. Do not include customer credentials, playback tokens, or personal information.</p>
+    <div class="controls">
+      <button id="run" type="button">Run probe</button>
+      <button id="copy" type="button" class="secondary" disabled>Copy JSON</button>
+      <button id="download" type="button" class="secondary" disabled>Download JSON</button>
+      <span id="status" role="status">Starting…</span>
+    </div>
+  </div>
+
+  <div class="card note">
+    <strong>What an accepted row proves:</strong> the browser accepted that EME configuration. It does not prove that playback uses hardware-secure decoding. Record actual playback and <code>chrome://media-internals</code> for that proof. Test built-in and external displays separately. Do not use Remote Desktop, a virtual machine, headless mode, or a browser profile with forced software rendering for the hardware result.
+  </div>
+
+  <div class="card">
+    <h2>Browser and platform</h2>
+    <div class="table-wrap"><table id="environment"><tbody></tbody></table></div>
+  </div>
+
+  <div class="card">
+    <h2>Key-system requests</h2>
+    <p class="small">Each row requests <code>video/mp4; codecs="avc1.42E01E"</code> and <code>audio/mp4; codecs="mp4a.40.2"</code> with <code>initDataTypes: ["cenc"]</code>. “Default” means that the request omitted the robustness field.</p>
+    <div class="table-wrap"><table id="results"><thead><tr><th>Key system</th><th>Video robustness</th><th>Audio robustness</th><th>Accepted?</th><th>Returned configuration</th><th>Error</th></tr></thead><tbody></tbody></table></div>
+  </div>
+
+  <div class="card">
+    <h2>MediaKeys and HDCP status</h2>
+    <p class="small">This checks whether a default accepted configuration can create MediaKeys and reports the browser’s HDCP policy status. The result depends on the connected display and its HDCP state.</p>
+    <div class="table-wrap"><table id="hdcp"><tbody></tbody></table></div>
+  </div>
+
+  <div class="card">
+    <h2>Export</h2>
+    <p class="small">Copy or download this JSON after the probe finishes. Review it before sharing. It contains browser and hardware-identifying version fields, but no playback tokens.</p>
+    <pre id="json">{}</pre>
+  </div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const VIDEO_TYPE = 'video/mp4; codecs="avc1.42E01E"';
+      const AUDIO_TYPE = 'audio/mp4; codecs="mp4a.40.2"';
+      const WIDEVINE = 'com.widevine.alpha';
+      const WIDEVINE_EXPERIMENT = 'com.widevine.alpha.experiment';
+      const PLAYREADY = 'com.microsoft.playready';
+      const PLAYREADY_RECOMMENDATION = 'com.microsoft.playready.recommendation';
+      const PLAYREADY_3000 = 'com.microsoft.playready.recommendation.3000';
+      const PLAYREADY_HARDWARE = 'com.microsoft.playready.hardware';
+
+      const runButton = document.getElementById('run');
+      const copyButton = document.getElementById('copy');
+      const downloadButton = document.getElementById('download');
+      const status = document.getElementById('status');
+      const labelInput = document.getElementById('label');
+      const jsonOutput = document.getElementById('json');
+      let lastResult = null;
+
+      const errorText = (error) => {
+        if (!error) return 'Unknown error';
+        return [error.name, error.message].filter(Boolean).join(': ') || String(error);
+      };
+
+      const summarizeCapabilities = (capabilities) => (capabilities || []).map((capability) => ({
+        contentType: capability.contentType,
+        robustness: capability.robustness || null,
+        encryptionScheme: capability.encryptionScheme || null
+      }));
+
+      const requestOne = async (keySystem, videoRobustness, audioRobustness) => {
+        const videoCapability = { contentType: VIDEO_TYPE };
+        const audioCapability = { contentType: AUDIO_TYPE };
+        if (videoRobustness !== null) videoCapability.robustness = videoRobustness;
+        if (audioRobustness !== null) audioCapability.robustness = audioRobustness;
+
+        const configuration = {
+          initDataTypes: ['cenc'],
+          videoCapabilities: [videoCapability],
+          audioCapabilities: [audioCapability]
+        };
+
+        const result = {
+          keySystem,
+          requestedVideoRobustness: videoRobustness,
+          requestedAudioRobustness: audioRobustness,
+          accepted: false,
+          returned: null,
+          error: null
+        };
+
+        try {
+          const access = await navigator.requestMediaKeySystemAccess(keySystem, [configuration]);
+          result.accepted = true;
+          const returned = access.getConfiguration();
+          result.returned = {
+            initDataTypes: returned.initDataTypes || [],
+            videoCapabilities: summarizeCapabilities(returned.videoCapabilities),
+            audioCapabilities: summarizeCapabilities(returned.audioCapabilities),
+            sessionTypes: returned.sessionTypes || []
+          };
+        } catch (error) {
+          result.error = errorText(error);
+        }
+        return result;
+      };
+
+      const requestMatrix = [
+        [WIDEVINE, null, null],
+        [WIDEVINE, 'SW_SECURE_CRYPTO', 'SW_SECURE_CRYPTO'],
+        [WIDEVINE, 'SW_SECURE_DECODE', 'SW_SECURE_DECODE'],
+        [WIDEVINE, 'HW_SECURE_CRYPTO', 'HW_SECURE_CRYPTO'],
+        [WIDEVINE, 'HW_SECURE_DECODE', 'HW_SECURE_DECODE'],
+        [WIDEVINE, 'HW_SECURE_ALL', 'HW_SECURE_ALL'],
+        [WIDEVINE, 'HW_SECURE_ALL', 'SW_SECURE_CRYPTO'],
+        [WIDEVINE, 'HW_SECURE_DECODE', 'SW_SECURE_CRYPTO'],
+        [WIDEVINE_EXPERIMENT, null, null],
+        [WIDEVINE_EXPERIMENT, 'HW_SECURE_ALL', 'HW_SECURE_ALL'],
+        [PLAYREADY, null, null],
+        [PLAYREADY, '3000', '3000'],
+        [PLAYREADY_RECOMMENDATION, null, null],
+        [PLAYREADY_RECOMMENDATION, '150', '150'],
+        [PLAYREADY_RECOMMENDATION, '2000', '2000'],
+        [PLAYREADY_RECOMMENDATION, '3000', '3000'],
+        [PLAYREADY_3000, null, null],
+        [PLAYREADY_3000, '3000', '3000'],
+        [PLAYREADY_HARDWARE, null, null]
+      ];
+
+      const getEnvironment = async () => {
+        const env = {
+          label: labelInput.value.trim() || null,
+          capturedAt: new Date().toISOString(),
+          href: location.href,
+          secureContext: window.isSecureContext,
+          userAgent: navigator.userAgent,
+          platform: navigator.platform || null,
+          vendor: navigator.vendor || null,
+          language: navigator.language || null,
+          mediaSource: 'MediaSource' in window,
+          requestMediaKeySystemAccess: typeof navigator.requestMediaKeySystemAccess === 'function',
+          mediaCapabilities: Boolean(navigator.mediaCapabilities)
+        };
+
+        if (navigator.userAgentData) {
+          env.userAgentData = {
+            brands: navigator.userAgentData.brands,
+            mobile: navigator.userAgentData.mobile,
+            platform: navigator.userAgentData.platform
+          };
+          if (navigator.userAgentData.getHighEntropyValues) {
+            try {
+              env.userAgentHighEntropy = await navigator.userAgentData.getHighEntropyValues([
+                'architecture', 'bitness', 'platformVersion', 'uaFullVersion', 'fullVersionList'
+              ]);
+            } catch (error) {
+              env.userAgentHighEntropyError = errorText(error);
+            }
+          }
+        }
+
+        try {
+          const gl = document.createElement('canvas').getContext('webgl');
+          const debug = gl && gl.getExtension('WEBGL_debug_renderer_info');
+          env.webgl = gl ? {
+            vendor: debug ? gl.getParameter(debug.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR),
+            renderer: debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)
+          } : null;
+        } catch (error) {
+          env.webglError = errorText(error);
+        }
+
+        return env;
+      };
+
+      const probeMediaKeys = async (keySystem) => {
+        const result = { keySystem, accepted: false, mediaKeysCreated: false, hdcp: {}, error: null };
+        try {
+          const access = await navigator.requestMediaKeySystemAccess(keySystem, [{
+            initDataTypes: ['cenc'],
+            videoCapabilities: [{ contentType: VIDEO_TYPE }],
+            audioCapabilities: [{ contentType: AUDIO_TYPE }]
+          }]);
+          result.accepted = true;
+          const mediaKeys = await access.createMediaKeys();
+          result.mediaKeysCreated = true;
+          result.mediaKeysClass = mediaKeys.constructor && mediaKeys.constructor.name || null;
+
+          if (typeof mediaKeys.getStatusForPolicy === 'function') {
+            for (const version of ['1.0', '1.1', '1.4', '2.2']) {
+              try {
+                result.hdcp[version] = await mediaKeys.getStatusForPolicy({ minHdcpVersion: version });
+              } catch (error) {
+                result.hdcp[version] = { error: errorText(error) };
+              }
+            }
+          } else {
+            result.hdcp = { unsupported: 'MediaKeys.getStatusForPolicy is not a function' };
+          }
+        } catch (error) {
+          result.error = errorText(error);
+        }
+        return result;
+      };
+
+      const renderEnvironment = (env) => {
+        const tbody = document.querySelector('#environment tbody');
+        tbody.replaceChildren();
+        const rows = [
+          ['Captured', env.capturedAt],
+          ['Label', env.label || '(none)'],
+          ['Secure context', String(env.secureContext)],
+          ['User agent', env.userAgent],
+          ['Platform', env.platform || ''],
+          ['Vendor', env.vendor || ''],
+          ['UA platform version', env.userAgentHighEntropy && env.userAgentHighEntropy.platformVersion || ''],
+          ['UA full version', env.userAgentHighEntropy && env.userAgentHighEntropy.uaFullVersion || ''],
+          ['WebGL vendor', env.webgl && env.webgl.vendor || ''],
+          ['WebGL renderer', env.webgl && env.webgl.renderer || '']
+        ];
+        for (const [name, value] of rows) {
+          const tr = document.createElement('tr');
+          const th = document.createElement('th');
+          const td = document.createElement('td');
+          th.textContent = name;
+          td.textContent = value || '(not reported)';
+          tr.append(th, td);
+          tbody.append(tr);
+        }
+      };
+
+      const renderResults = (results) => {
+        const tbody = document.querySelector('#results tbody');
+        tbody.replaceChildren();
+        for (const item of results) {
+          const tr = document.createElement('tr');
+          const cells = [
+            item.keySystem,
+            item.requestedVideoRobustness === null ? 'Default' : item.requestedVideoRobustness,
+            item.requestedAudioRobustness === null ? 'Default' : item.requestedAudioRobustness,
+            item.accepted ? 'Yes' : 'No',
+            item.returned ? JSON.stringify(item.returned) : '',
+            item.error || ''
+          ];
+          cells.forEach((value, index) => {
+            const td = document.createElement('td');
+            td.textContent = value;
+            if (index === 3) td.className = item.accepted ? 'yes' : 'no';
+            if (index === 4) td.style.minWidth = '250px';
+            tr.append(td);
+          });
+          tbody.append(tr);
+        }
+      };
+
+      const renderMediaKeys = (items) => {
+        const tbody = document.querySelector('#hdcp tbody');
+        tbody.replaceChildren();
+        for (const item of items) {
+          const tr = document.createElement('tr');
+          const td = document.createElement('td');
+          td.textContent = JSON.stringify(item);
+          tr.append(td);
+          tbody.append(tr);
+        }
+      };
+
+      const setExport = (result) => {
+        lastResult = result;
+        jsonOutput.textContent = JSON.stringify(result, null, 2);
+        copyButton.disabled = false;
+        downloadButton.disabled = false;
+      };
+
+      const runProbe = async () => {
+        runButton.disabled = true;
+        copyButton.disabled = true;
+        downloadButton.disabled = true;
+        status.textContent = 'Probing… keep this tab open';
+        const result = {
+          schema: 'windows-drm-probe-v1',
+          environment: await getEnvironment(),
+          requests: [],
+          mediaKeys: []
+        };
+        try {
+          for (const [keySystem, videoRobustness, audioRobustness] of requestMatrix) {
+            status.textContent = `Probing ${keySystem}…`;
+            result.requests.push(await requestOne(keySystem, videoRobustness, audioRobustness));
+          }
+          for (const keySystem of [WIDEVINE, PLAYREADY, PLAYREADY_RECOMMENDATION, PLAYREADY_3000]) {
+            status.textContent = `Creating MediaKeys for ${keySystem}…`;
+            result.mediaKeys.push(await probeMediaKeys(keySystem));
+          }
+          renderEnvironment(result.environment);
+          renderResults(result.requests);
+          renderMediaKeys(result.mediaKeys);
+          setExport(result);
+          status.textContent = `Finished: ${result.requests.filter((item) => item.accepted).length} of ${result.requests.length} requests accepted`;
+        } catch (error) {
+          result.fatalError = errorText(error);
+          setExport(result);
+          status.textContent = `Stopped: ${result.fatalError}`;
+        } finally {
+          runButton.disabled = false;
+        }
+      };
+
+      copyButton.addEventListener('click', async () => {
+        if (!lastResult) return;
+        try {
+          await navigator.clipboard.writeText(jsonOutput.textContent);
+          status.textContent = 'JSON copied';
+        } catch (error) {
+          status.textContent = 'Clipboard failed. Select the JSON manually.';
+        }
+      });
+
+      downloadButton.addEventListener('click', () => {
+        if (!lastResult) return;
+        const blob = new Blob([JSON.stringify(lastResult, null, 2) + '\n'], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        link.href = url;
+        link.download = `windows-drm-probe-${stamp}.json`;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+      });
+
+      runProbe();
+    })();
+  </script>
+</body>
+</html>
